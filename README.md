@@ -739,6 +739,24 @@ layers:
     secrets, and impostors in a writable `/usr/local/bin`, which the action
     must refuse before running.
 
+### Fuzzing
+
+`tests/fuzz/` holds [Atheris][atheris] harnesses for the code that parses
+untrusted bytes: credential archive extraction, the tag signature and GPG
+reply checks, and the image, hosts and bridge inputs. Each harness checks
+every result against an oracle of its own, not the code under test. CI
+does not run them; install Atheris and run one by hand:
+
+```bash
+pip install atheris
+python3 tests/fuzz/fuzz_credential_archive.py -max_total_time=300
+python3 tests/fuzz/fuzz_credential_archive.py crash-file  # replay one input
+```
+
+With no input file named, a harness fuzzes from its built-in seeds. The
+unit tests replay those seeds without Atheris, and check that each oracle
+flags a wrong answer.
+
 ### Live signing
 
 `.github/workflows/live-signing.yaml` tests real infrastructure, one job per
@@ -851,7 +869,9 @@ default retries and the 20-minute job.
 - `scripts/container/` runs inside the client image. It stays valid under
   Python 2.7, which the legacy image ships, as well as Python 3.
 - `containers/` holds the pinned client images.
+- `tests/fuzz/` holds the Atheris fuzz harnesses.
 
 [sigul]: https://pagure.io/sigul
 [legacy]: https://github.com/lfit/sigul-sign-action
 [rsd]: https://github.com/lfit/releng-sigul-docker
+[atheris]: https://github.com/google/atheris
