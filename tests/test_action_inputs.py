@@ -11,7 +11,13 @@ from pathlib import Path
 
 from action_common import ActionError, InputError, Messages
 from action_inputs import build_plan, parse_bool, parse_int
-from client_image import read_pin, resolve_hosts, resolve_image, split_reference
+from client_image import (
+    bespoke_image,
+    read_pin,
+    resolve_hosts,
+    resolve_image,
+    split_reference,
+)
 from sign_targets import plan_sign_data
 
 from tests.helpers import PINS_DIR, base_env, make_repository, scratch
@@ -128,6 +134,23 @@ class ImageTests(unittest.TestCase):
             with self.subTest(image=image, tag=tag, digest=digest):
                 with self.assertRaises(InputError):
                     _ = resolve_image("", image, tag, digest, PINS_DIR)
+
+    @unittest.expectedFailure
+    def test_bespoke_image_rejects_line_breaks(self) -> None:
+        # '$' also matches before a final newline, so each part must be
+        # matched whole. Found by fuzzing bespoke_image.
+        cases = [
+            ("ghcr.io/org/client\n", "v1", ""),
+            ("ghcr.io/org/client", "v1\n", ""),
+            ("ghcr.io/org/client", "", DIGEST + "\n"),
+            (f"ghcr.io/org/client:v1\n@{DIGEST}", "", ""),
+        ]
+        for image, tag, digest in cases:
+            with self.subTest(image=image, tag=tag, digest=digest):
+                with self.assertRaises(InputError):
+                    _ = bespoke_image(image, tag, digest)
+        with self.assertRaises(InputError):
+            _ = resolve_image("", f"ghcr.io/org/client:v1\n@{DIGEST}", "", "", PINS_DIR)
 
 
 class HostsTests(unittest.TestCase):
