@@ -121,11 +121,12 @@ def bespoke_image(image: str, tag: str, digest: str) -> Image:
             "the digest is given twice: in container-image and container-digest"
         )
     tag, digest = own_tag or tag, own_digest or digest
-    if not _NAME.match(name):
+    # fullmatch: '$' alone would also accept a final newline.
+    if not _NAME.fullmatch(name):
         raise InputError(f"container-image is not a valid image name: '{name}'")
-    if tag and not _TAG.match(tag):
+    if tag and not _TAG.fullmatch(tag):
         raise InputError(f"container-tag is not a valid tag: '{tag}'")
-    if digest and not _DIGEST.match(digest):
+    if digest and not _DIGEST.fullmatch(digest):
         raise InputError(
             f"container-digest must be 'sha256:' and 64 hex digits (got '{digest}')"
         )

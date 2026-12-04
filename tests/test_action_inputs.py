@@ -135,7 +135,6 @@ class ImageTests(unittest.TestCase):
                 with self.assertRaises(InputError):
                     _ = resolve_image("", image, tag, digest, PINS_DIR)
 
-    @unittest.expectedFailure
     def test_bespoke_image_rejects_line_breaks(self) -> None:
         # '$' also matches before a final newline, so each part must be
         # matched whole. Found by fuzzing bespoke_image.
