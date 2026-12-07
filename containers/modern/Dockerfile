@@ -11,4 +11,4 @@
 # the tag and digest current (.github/dependabot.yml). The testing
 # workflow runs the container-side scripts inside whatever this pins,
 # so a bump is exercised before it can reach a caller.
-FROM ghcr.io/lfreleng-actions/sigul-docker-k8s/client:v2.9.1@sha256:82f505dc771815e31bda62951fe1b03aad64d8346b9d91e1a37d2a9c0b89142a
+FROM ghcr.io/lfreleng-actions/sigul-docker-k8s/client:v2.13.1@sha256:02cfa051ff1de3cb7ce595fcf997ed7bddc20588e83c06713b5b153d4a8a7d94
