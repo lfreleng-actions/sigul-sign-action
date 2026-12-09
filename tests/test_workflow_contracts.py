@@ -12,6 +12,7 @@ import socket
 import subprocess
 import textwrap
 import unittest
+from collections.abc import Callable
 from functools import cached_property
 from pathlib import Path
 from typing import cast
@@ -72,6 +73,8 @@ VALIDATION_SCRIPT = shell_body(VALIDATION_STEP)
 
 # The readiness guard every live step after the readiness check carries.
 READY = "steps.ready.outputs.ready == 'true'"
+# What sets a project's later steps on the 1Password path.
+OP_SOURCE = "vars.SIGUL_OP_VAULT != ''"
 
 # Modern-stack bridges named after the project they serve.
 PROJECT_BRIDGES = (
@@ -290,6 +293,32 @@ def harden_runner_allowlist() -> str:
     return found[1]
 
 
+def allowlist_arguments() -> list[str]:
+    """The allow list's format() arguments, each folded onto one line."""
+    text = " ".join(harden_runner_allowlist().split())
+    found = re.fullmatch(r"\$\{\{ format\((.*)\) \}\}", text)
+    if found is None:
+        raise ValueError(f"Expected one format() expression: {text}")
+    arguments: list[str] = []
+    depth, quoted, start = 0, False, 0
+    body = found[1]
+    for index, char in enumerate(body):
+        if char == "'":
+            quoted = not quoted
+        elif not quoted and char == "(":
+            depth += 1
+        elif not quoted and char == ")":
+            depth -= 1
+        elif not quoted and depth == 0 and char == ",":
+            arguments.append(body[start:index].strip())
+            start = index + 1
+    arguments.append(body[start:].strip())
+    # Expression literals hold no escaped quotes, so these must balance.
+    if depth or quoted:
+        raise ValueError(f"Unbalanced allow list expression: {text}")
+    return arguments
+
+
 class LiveAllowlistTests(unittest.TestCase):
     def test_allowlist_is_one_expression(self) -> None:
         # harden-runner's agent splits allowed-endpoints on spaces only. A
@@ -328,6 +357,128 @@ class LiveAllowlistTests(unittest.TestCase):
         for host in PROJECT_BRIDGES:
             with self.subTest(host=host):
                 self.assertIn(f"'{host}'", block)
+
+    def test_every_format_argument_has_a_placeholder(self) -> None:
+        template, *values = allowlist_arguments()
+        placeholders = re.findall(r"\{(\d+)\}", template.strip("'"))
+        self.assertEqual(
+            placeholders, [str(number) for number in range(len(values))], template
+        )
+
+    def test_1password_endpoints_open_only_for_a_1password_project(self) -> None:
+        _, *values = allowlist_arguments()
+        guarded = f"{OP_SOURCE} &&"
+        found = [
+            value
+            for value in values
+            if re.search(r"SIGUL_OP|1password|agilebits", value, re.IGNORECASE)
+        ]
+        self.assertTrue(found, values)
+        for value in found:
+            with self.subTest(value=value):
+                self.assertTrue(value.startswith(guarded), value)
+                self.assertTrue(value.endswith("|| ''"), value)
+                # Each operand of the conjunction must be the guard or a
+                # condition on the host; a top-level || would bypass it.
+                self.assertEqual(value.count(" || ''"), 1, value)
+        joined = "\n".join(found)
+        self.assertIn("'cache.agilebits.com:443'", joined)
+        host = next(value for value in found if "vars.SIGUL_OP_HOST" in value)
+        self.assertIn("format('{0}:443', vars.SIGUL_OP_HOST)", host)
+        for check in (
+            "endsWith(vars.SIGUL_OP_HOST, '.1password.com')",
+            "endsWith(vars.SIGUL_OP_HOST, '.1password.eu')",
+            "endsWith(vars.SIGUL_OP_HOST, '.1password.ca')",
+            "!contains(vars.SIGUL_OP_HOST, ' ')",
+            "!contains(vars.SIGUL_OP_HOST, ':')",
+            "!contains(vars.SIGUL_OP_HOST, '/')",
+        ):
+            with self.subTest(check=check):
+                self.assertIn(check, host)
+        # A project using SIGUL_CREDENTIALS keeps today's endpoints exactly.
+        for value in values:
+            if value not in found:
+                with self.subTest(value=value):
+                    self.assertNotIn("vars.", value)
+
+    def test_1password_host_guard_refuses_what_could_widen_the_list(self) -> None:
+        guard = op_host_guard()
+        for host in (
+            "example.1password.com",
+            "example.1password.eu",
+            "example.1password.ca",
+            "a-b.c9.1password.com",
+        ):
+            with self.subTest(host=host):
+                self.assertTrue(guard(host))
+        for host in (
+            "",
+            "1password.com",
+            ".1password.com",
+            "xyzzy..1password.com",
+            "*.1password.com",
+            "xyzzy.*.1password.com",
+            "xyzzy.1password.com:443",
+            "evil.example:443.1password.com",
+            "evil.example xyzzy.1password.com",
+            "evil.example/xyzzy.1password.com",
+            "evil.example\nxyzzy.1password.com",
+            "evil.example\txyzzy.1password.com",
+            "evil.example\rxyzzy.1password.com",
+            'evil"xyzzy.1password.com',
+            "xyzzy.1password.com.example.invalid",
+            "xyzzy.example.invalid",
+        ):
+            with self.subTest(host=host):
+                self.assertFalse(guard(host))
+
+
+def op_host_guard() -> Callable[[str], bool]:
+    """Evaluate the allow list's conditions on SIGUL_OP_HOST, as GitHub does.
+
+    Expression string functions ignore case, and toJSON escapes control
+    characters, quotes and backslashes. An unknown clause raises, so a
+    changed guard needs this model changed with it.
+    """
+    _, *values = allowlist_arguments()
+    value = next(value for value in values if "vars.SIGUL_OP_HOST" in value)
+    head, tail = f"{OP_SOURCE} && ", " && format('{0}:443', vars.SIGUL_OP_HOST) || ''"
+    if not (value.startswith(head) and value.endswith(tail)):
+        raise ValueError(f"Unexpected host guard: {value}")
+    clause = re.compile(
+        r"(!?)(endsWith|startsWith|contains)\("
+        + r"(toJSON\(vars\.SIGUL_OP_HOST\)|vars\.SIGUL_OP_HOST), '([^']*)'\)"
+    )
+
+    def term(text: str) -> Callable[[str], bool]:
+        found = clause.fullmatch(text)
+        if found is None:
+            raise ValueError(f"Unexpected host condition: {text}")
+        negate, function, subject, literal = found.groups()
+
+        def check(host: str) -> bool:
+            if subject.startswith("toJSON"):
+                host = json.dumps(host, ensure_ascii=False)
+            host, needle = host.lower(), literal.lower()
+            result = {
+                "endsWith": host.endswith,
+                "startsWith": host.startswith,
+                "contains": host.__contains__,
+            }[function](needle)
+            return result != bool(negate)
+
+        return check
+
+    def either(options: list[Callable[[str], bool]]) -> Callable[[str], bool]:
+        return lambda host: any(option(host) for option in options)
+
+    checks: list[Callable[[str], bool]] = []
+    for part in value[len(head) : -len(tail)].split(" && "):
+        if part.startswith("(") and part.endswith(")"):
+            checks.append(either([term(option) for option in part[1:-1].split(" || ")]))
+        else:
+            checks.append(term(part))
+    return lambda host: all(check(host) for check in checks)
 
 
 class LiveBridgeSelectionTests(WorkflowShellTests):
@@ -456,6 +607,178 @@ class LiveCredentialTests(WorkflowShellTests):
             f"config={CONFIG}\npassword={phrase}\npki={PKI}\n",
         )
 
+    def unpack_loaded(self, **values: str) -> subprocess.CompletedProcess[str]:
+        """Run the step as a 1Password project does, with no document."""
+        loaded = {**VALID, **values}
+        done = self.shell(
+            live_script("Unpack Sigul credentials"),
+            CREDENTIAL_SOURCE="1password",
+            SIGUL_CREDENTIALS="",
+            LOADED_CONFIG=loaded["config"],
+            LOADED_PASSWORD=loaded["password"],
+            LOADED_PKI=loaded["pki"],
+            GITHUB_OUTPUT=str(self.root / "output"),
+        )
+        self.addCleanup(self.assertNotIn, "Traceback", done.stdout + done.stderr)
+        return done
+
+    def test_1password_values_write_every_field(self) -> None:
+        phrase = "prefix:%25suffix"
+        done = self.unpack_loaded(password=phrase)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertEqual(
+            (self.root / "output").read_text(),
+            f"config={CONFIG}\npassword={phrase}\npki={PKI}\n",
+        )
+        for value in (CONFIG, "prefix:%2525suffix", PKI):
+            self.assertIn(f"::add-mask::{value}\n", done.stdout)
+
+    def test_1password_values_are_masked_before_any_output(self) -> None:
+        done = self.shell(
+            live_script("Unpack Sigul credentials"),
+            CREDENTIAL_SOURCE="1password",
+            SIGUL_CREDENTIALS="",
+            LOADED_CONFIG=CONFIG,
+            LOADED_PASSWORD=PHRASE,
+            LOADED_PKI=PKI,
+            GITHUB_OUTPUT=str(self.root / "missing" / "output"),
+        )
+        self.assertNotEqual(done.returncode, 0, done.stdout + done.stderr)
+        for value in VALID.values():
+            self.assertIn(f"::add-mask::{value}\n", done.stdout)
+
+    def test_empty_or_multi_line_1password_values_are_refused(self) -> None:
+        for key in VALID:
+            for value in ("", f"{PHRASE}\nsecond", f"{PHRASE}\rsecond", "\n"):
+                with self.subTest(key=key, value=value):
+                    (self.root / "output").unlink(missing_ok=True)
+                    done = self.unpack_loaded(**{key: value})
+                    self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+                    self.assertIn(
+                        f"::error::1Password field {key} must be one non-empty line",
+                        done.stdout + done.stderr,
+                    )
+                    self.assertFalse((self.root / "output").exists())
+                    for secret in (*VALID.values(), "second"):
+                        self.assertNotIn(secret, done.stdout + done.stderr)
+
+
+# Valid 1Password settings, as a project's environment variables.
+OP_SETTINGS = {
+    "SIGUL_OP_VAULT": "synthetic-vault",
+    "SIGUL_OP_ITEM": "",
+    "SIGUL_OP_HOST": "example.1password.com",
+    "OWNER": "lfreleng-actions",
+}
+
+
+class LiveOnePasswordSettingsTests(WorkflowShellTests):
+    def settle(self, **env: str) -> tuple[subprocess.CompletedProcess[str], str]:
+        output = self.root / "output"
+        output.unlink(missing_ok=True)
+        done = self.shell(
+            live_script("Check the 1Password settings"),
+            GITHUB_OUTPUT=str(output),
+            **{**OP_SETTINGS, **env},
+        )
+        self.addCleanup(self.assertNotIn, "Traceback", done.stdout + done.stderr)
+        return done, output.read_text() if output.exists() else ""
+
+    def assert_refused(self, variable: str, value: str) -> None:
+        done, output = self.settle(**{variable: value})
+        self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+        self.assertIn(f"::error::{variable} ", done.stdout + done.stderr)
+        self.assertEqual(output, "")
+        # Each refused value worth spotting carries this marker.
+        self.assertNotIn("xyzzy", done.stdout + done.stderr)
+
+    def test_valid_settings_write_the_mapping_and_the_item(self) -> None:
+        for item, expected in (("", "sigul"), ("Sigul_2.release-x", None)):
+            with self.subTest(item=item):
+                done, output = self.settle(SIGUL_OP_ITEM=item)
+                self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+                outputs = dict(line.split("=", 1) for line in output.splitlines())
+                self.assertEqual(set(outputs), {"vault_mapping", "item"})
+                self.assertEqual(outputs["item"], expected or item)
+                self.assertEqual(
+                    json.loads(base64.b64decode(outputs["vault_mapping"])),
+                    [{"key": "lfreleng-actions", "value": "synthetic-vault"}],
+                )
+
+    def test_each_project_names_its_item_in_a_shared_vault(self) -> None:
+        vault = "y2ve7o25jvgpb2zhxqtkjopefi"
+        for item in ("sigul-onap", "sigul-opendaylight", "sigul-o-ran-sc"):
+            with self.subTest(item=item):
+                done, output = self.settle(SIGUL_OP_VAULT=vault, SIGUL_OP_ITEM=item)
+                self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+                outputs = dict(line.split("=", 1) for line in output.splitlines())
+                self.assertEqual(outputs["item"], item)
+                self.assertEqual(
+                    json.loads(base64.b64decode(outputs["vault_mapping"])),
+                    [{"key": "lfreleng-actions", "value": vault}],
+                )
+
+    def test_every_accepted_host_suffix(self) -> None:
+        for host in (
+            "example.1password.com",
+            "example.1password.eu",
+            "example.1password.ca",
+            "a-b.c9.1password.com",
+        ):
+            with self.subTest(host=host):
+                done, _ = self.settle(SIGUL_OP_HOST=host)
+                self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+
+    def test_a_bad_vault_or_item_is_refused_unprinted(self) -> None:
+        for variable in ("SIGUL_OP_VAULT", "SIGUL_OP_ITEM"):
+            for value in (
+                "bad/name-xyzzy",
+                "bad name-xyzzy",
+                "bad-xyzzy\n",
+                "bad\nname-xyzzy",
+                "bad:name-xyzzy",
+                "bad\u00e9name-xyzzy",
+                "::warning::xyzzy",
+                " ",
+            ):
+                with self.subTest(variable=variable, value=value):
+                    self.assert_refused(variable, value)
+        self.assert_refused("SIGUL_OP_VAULT", "")
+
+    def test_a_bad_host_is_refused_unprinted(self) -> None:
+        for host in (
+            "",
+            "xyzzy.1password.com:443",
+            "example.1password.com/xyzzy",
+            "Xyzzy.1password.com",
+            "xyzzy.1password.com ",
+            "xyzzy.example.1password.com\n",
+            "1password.com",
+            ".1password.com",
+            "-xyzzy.1password.com",
+            "xyzzy.1password.com.example.invalid",
+            "xyzzy.example.invalid",
+            "xyzzy example.1password.com",
+            "https://xyzzy.1password.com",
+            "xyzzy..1password.com",
+        ):
+            with self.subTest(host=host):
+                self.assert_refused("SIGUL_OP_HOST", host)
+
+    def test_settings_reach_the_step_through_env(self) -> None:
+        step = named_step(LIVE_STEPS, "Check the 1Password settings")
+        self.assertRegex(step, r"(?m)^        id: opvars$")
+        for line in (
+            "SIGUL_OP_VAULT: ${{ vars.SIGUL_OP_VAULT }}",
+            "SIGUL_OP_ITEM: ${{ vars.SIGUL_OP_ITEM }}",
+            "SIGUL_OP_HOST: ${{ vars.SIGUL_OP_HOST }}",
+            "OWNER: ${{ github.repository_owner }}",
+        ):
+            with self.subTest(line=line):
+                self.assertIn(line, step)
+        self.assertNotIn("secrets.", step)
+        self.assertEqual(step_condition(step), f"${{{{ {READY} && {OP_SOURCE} }}}}")
+
 
 def bound_port(sock: socket.socket) -> int:
     """Return the port an IPv4 socket is bound to."""
@@ -510,9 +833,20 @@ class LiveBridgePinTests(WorkflowShellTests):
 COMPLETE_PROJECT = {
     "PROJECT": "synthetic-project",
     "HAVE_CREDENTIALS": "true",
+    "HAVE_OP_TOKEN": "false",
+    "SIGUL_OP_VAULT": "",
+    "SIGUL_OP_HOST": "",
     "SIGUL_KEY": "synthetic-key",
     "SIGUL_URI": "sigul-bridge.opensearch.org",
     "SIGUL_PUBLIC_KEY": "synthetic expected public key",
+}
+# The same project, with its credentials in 1Password instead.
+OP_PROJECT = {
+    **COMPLETE_PROJECT,
+    "HAVE_CREDENTIALS": "false",
+    "HAVE_OP_TOKEN": "true",
+    "SIGUL_OP_VAULT": "synthetic-vault",
+    "SIGUL_OP_HOST": "example.1password.com",
 }
 
 
@@ -566,9 +900,100 @@ class LiveReadinessTests(WorkflowShellTests):
         step = named_step(LIVE_STEPS, "Check environment readiness")
         self.assertRegex(step, r"(?m)^        id: ready$")
         self.assertIn("HAVE_CREDENTIALS: ${{ secrets.SIGUL_CREDENTIALS != '' }}", step)
+        self.assertIn("HAVE_OP_TOKEN: ${{ secrets.OP_SERVICE_ACCOUNT != '' }}", step)
         self.assertEqual(
-            re.findall(r"secrets\.\w+", step), ["secrets.SIGUL_CREDENTIALS"]
+            re.findall(r"secrets\.\w+(?: != '')?", step),
+            [
+                "secrets.SIGUL_CREDENTIALS != ''",
+                "secrets.OP_SERVICE_ACCOUNT != ''",
+            ],
         )
+
+    def test_a_1password_project_is_ready(self) -> None:
+        for item in ("", "sigul-other"):
+            with self.subTest(item=item):
+                (self.root / "output").unlink(missing_ok=True)
+                done, output = self.check(**{**OP_PROJECT, "SIGUL_OP_ITEM": item})
+                self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+                self.assertEqual(output, "ready=true\n")
+                self.assertNotIn("::notice::", done.stdout)
+
+    def test_a_secret_project_ignores_a_visible_token(self) -> None:
+        # A repository-level token reaches every environment.
+        for env in (
+            {"HAVE_OP_TOKEN": "true"},
+            {"HAVE_OP_TOKEN": "true", "SIGUL_OP_HOST": "example.1password.com"},
+        ):
+            with self.subTest(env=env):
+                (self.root / "output").unlink(missing_ok=True)
+                done, output = self.check(**env)
+                self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+                self.assertEqual(output, "ready=true\n")
+                self.assertNotIn("::error::", done.stdout + done.stderr)
+                self.assertNotIn("::notice::", done.stdout)
+
+    def test_a_token_without_a_vault_is_a_secret_project(self) -> None:
+        done, output = self.check(**{**OP_PROJECT, "SIGUL_OP_VAULT": ""})
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertEqual(output, "ready=false\n")
+        self.assertIn(
+            "::notice::synthetic-project: not configured, missing"
+            + " secret SIGUL_CREDENTIALS; skipping\n",
+            done.stdout,
+        )
+
+    def test_neither_source_is_not_configured(self) -> None:
+        done, output = self.check(HAVE_CREDENTIALS="false", HAVE_OP_TOKEN="false")
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertEqual(output, "ready=false\n")
+        self.assertIn("::notice::synthetic-project: not configured", done.stdout)
+        self.assertIn("SIGUL_CREDENTIALS", done.stdout)
+
+    def test_both_sources_are_a_configuration_error(self) -> None:
+        for env in (
+            {**OP_PROJECT, "HAVE_CREDENTIALS": "true"},
+            # A stray vault would open the 1Password path and its endpoints.
+            {"SIGUL_OP_VAULT": "synthetic-vault"},
+            {"SIGUL_OP_VAULT": "synthetic-vault", "HAVE_OP_TOKEN": "true"},
+        ):
+            with self.subTest(env=env):
+                (self.root / "output").unlink(missing_ok=True)
+                done, output = self.check(**env)
+                self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+                self.assertEqual(output, "")
+                errors = [
+                    line for line in done.stdout.splitlines() if "::error::" in line
+                ]
+                self.assertEqual(len(errors), 1, done.stdout)
+                self.assertIn("synthetic-project", errors[0])
+                self.assertIn("SIGUL_CREDENTIALS", errors[0])
+                self.assertIn("SIGUL_OP_VAULT", errors[0])
+                self.assertIn("keep one", errors[0])
+                self.assertNotIn("synthetic-vault", done.stdout + done.stderr)
+
+    def test_a_1password_project_names_each_missing_variable(self) -> None:
+        for env, items in (
+            ({"HAVE_OP_TOKEN": "false"}, ("secret OP_SERVICE_ACCOUNT",)),
+            ({"SIGUL_OP_HOST": " "}, ("variable SIGUL_OP_HOST",)),
+            (
+                {"HAVE_OP_TOKEN": "false", "SIGUL_OP_HOST": "", "SIGUL_KEY": ""},
+                (
+                    "secret OP_SERVICE_ACCOUNT",
+                    "variable SIGUL_OP_HOST",
+                    "variable SIGUL_KEY",
+                ),
+            ),
+        ):
+            with self.subTest(env=env):
+                (self.root / "output").unlink(missing_ok=True)
+                done, output = self.check(**{**OP_PROJECT, **env})
+                self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+                self.assertEqual(output, "ready=false\n")
+                notices = [
+                    line for line in done.stdout.splitlines() if "::notice::" in line
+                ]
+                self.assertEqual(len(notices), 1, done.stdout)
+                self.assertIn(f"missing {', '.join(items)}; skipping", notices[0])
 
     def test_every_later_step_is_guarded_by_readiness(self) -> None:
         ready = LIVE_STEPS.index(named_step(LIVE_STEPS, "Check environment readiness"))
@@ -678,6 +1103,12 @@ PROJECTS = {
     "alpha": {"container": "legacy", "enabled": True},
     "beta": {"container": "modern", "enabled": True},
     "gamma": {"container": "legacy", "enabled": False},
+}
+# Adds projects that run only when a manual run names them.
+MANUAL_PROJECTS = {
+    **PROJECTS,
+    "release": {"container": "modern", "enabled": True, "manual": True},
+    "dormant": {"container": "modern", "enabled": False, "manual": True},
 }
 
 
@@ -841,6 +1272,78 @@ class ResolveTests(WorkflowShellTests):
                 line = f"        uses: lfreleng-actions/list-splitter-action@{ref}\n"
                 self.assertNotRegex(line, LIST_SPLITTER_PIN)
 
+    def test_a_manual_project_stays_out_of_a_schedule(self) -> None:
+        done, outputs = self.resolve(
+            projects=MANUAL_PROJECTS, EVENT_NAME="schedule", MODE_INPUT=""
+        )
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assert_selected(outputs, ("alpha", "legacy"), ("beta", "modern"))
+
+    def test_a_manual_project_stays_out_of_a_blank_manual_run(self) -> None:
+        done, outputs = self.resolve([], MANUAL_PROJECTS)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assert_selected(outputs, ("alpha", "legacy"), ("beta", "modern"))
+        self.assertNotIn("::warning::", done.stdout)
+
+    def test_a_manual_project_is_selected_when_named(self) -> None:
+        done, outputs = self.resolve(["Release", "beta"], MANUAL_PROJECTS)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assert_selected(outputs, ("release", "modern"), ("beta", "modern"))
+
+    def test_a_disabled_manual_project_named_is_skipped(self) -> None:
+        done, outputs = self.resolve(["dormant", "beta"], MANUAL_PROJECTS)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assert_selected(outputs, ("beta", "modern"))
+        self.assertIn(
+            "::warning::Skipping dormant: disabled in SIGUL_LIVE_PROJECTS\n",
+            done.stdout,
+        )
+
+    def test_a_manual_flag_must_be_true_or_false(self) -> None:
+        manuals: tuple[object, ...] = ("true", 1, 0, None, [])
+        for manual in manuals:
+            with self.subTest(manual=manual):
+                done, outputs = self.resolve(
+                    projects={
+                        **PROJECTS,
+                        "beta": {
+                            "container": "modern",
+                            "enabled": True,
+                            "manual": manual,
+                        },
+                    }
+                )
+                self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+                self.assertIn(
+                    "::error::SIGUL_LIVE_PROJECTS.beta.manual must be true or false\n",
+                    done.stdout,
+                )
+                self.assertEqual(outputs, {})
+
+    def test_an_explicit_false_manual_flag_selects_as_before(self) -> None:
+        projects = {
+            name: {**entry, "manual": False} for name, entry in PROJECTS.items()
+        }
+        done, outputs = self.resolve(projects=projects)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assert_selected(outputs, ("alpha", "legacy"), ("beta", "modern"))
+
+    def test_the_summary_lists_manual_projects_left_out(self) -> None:
+        for env in ({}, {"EVENT_NAME": "schedule", "MODE_INPUT": ""}):
+            with self.subTest(env=env):
+                _ = (self.root / "summary").write_text("")
+                done, _ = self.resolve([], MANUAL_PROJECTS, **env)
+                self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+                summary = (self.root / "summary").read_text()
+                self.assertIn("Not selected, run only when named:", summary)
+                self.assertIn("- `release`", summary)
+                # Disabled projects are out for that reason, not this one.
+                self.assertNotIn("`dormant`", summary)
+        _ = (self.root / "summary").write_text("")
+        done, _ = self.resolve(["release"], MANUAL_PROJECTS)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertNotIn("run only when named", (self.root / "summary").read_text())
+
     def sized(
         self, payload: str, names: list[str] | None = None, **env: str
     ) -> tuple[subprocess.CompletedProcess[str], dict[str, str]]:
@@ -969,6 +1472,13 @@ def action_default(name: str) -> str:
 
 
 LIVE_SOURCE = (REPOSITORY / ".github" / "workflows" / "live-signing.yaml").read_text()
+
+CREDENTIAL_LOAD = "uses: lfreleng-actions/credential-load-action@"
+# Any release of credential-load-action, pinned to a full commit SHA with its tag.
+CREDENTIAL_LOAD_PIN = re.compile(
+    r"(?m)^ +uses: lfreleng-actions/credential-load-action@[0-9a-f]{40}"
+    + r"  # v\d+(\.\d+)*$"
+)
 
 # Each mode's action call, and the inputs only it passes.
 ACTION_CALLS = {
@@ -1106,6 +1616,86 @@ class LiveSigningWiringTests(unittest.TestCase):
                 step = named_step(LIVE_STEPS, name)
                 self.assertNotIn("max-retries:", step)
                 self.assertNotIn("attempt-timeout:", step)
+
+    def test_the_1password_loads_are_pinned_and_wired(self) -> None:
+        loads = [step for step in LIVE_STEPS if CREDENTIAL_LOAD in step]
+        self.assertEqual(len(loads), 3)
+        fields: list[str] = []
+        for step in loads:
+            with self.subTest(step=step.splitlines()[0]):
+                self.assertRegex(step, CREDENTIAL_LOAD_PIN)
+                self.assertEqual(
+                    step_condition(step), f"${{{{ {READY} && {OP_SOURCE} }}}}"
+                )
+                for line in (
+                    "op_service_account_token: ${{ secrets.OP_SERVICE_ACCOUNT }}",
+                    "vault_mapping_json: ${{ steps.opvars.outputs.vault_mapping }}",
+                    "credential_name: ${{ steps.opvars.outputs.item }}",
+                    "credential_grants_json: ${{ vars.CREDENTIAL_LOAD_GRANTS }}",
+                ):
+                    self.assertIn(" " + line + "\n", " " + step.strip() + "\n")
+                self.assertNotIn("export_env", step)
+                self.assertNotIn("checkout:", step)
+                field = re.search(r"(?m)^          field: '?(\w+)'?$", step)
+                self.assertIsNotNone(field, step)
+                if field is not None:
+                    fields.append(field[1])
+                    self.assertRegex(step, rf"(?m)^        id: op-{field[1]}$")
+        self.assertEqual(sorted(fields), ["config", "password", "pki"])
+
+    def test_the_token_reaches_the_loads_alone(self) -> None:
+        token = "secrets.OP_SERVICE_ACCOUNT"
+        # The token may be a repository secret, visible to every project's
+        # job, so only steps that run for a 1Password project may read it.
+        for step in LIVE_STEPS:
+            with self.subTest(step=step.splitlines()[0]):
+                if CREDENTIAL_LOAD in step:
+                    self.assertEqual(re.findall(r"secrets\.\w+", step), [token], step)
+                    self.assertEqual(
+                        step_condition(step), f"${{{{ {READY} && {OP_SOURCE} }}}}"
+                    )
+                elif step == named_step(LIVE_STEPS, "Check environment readiness"):
+                    # A presence flag, never the value.
+                    self.assertEqual(step.count(token), 1, step)
+                    self.assertIn(f"{token} != ''", step)
+                else:
+                    self.assertNotIn(token, step)
+        live = LIVE_SOURCE.split("\n  live:\n", 1)[1].split("\n    steps:\n")[0]
+        self.assertNotIn("secrets.", live)
+        self.assertEqual(len(re.findall(rf"{re.escape(token)}\b", LIVE_SOURCE)), 4)
+        self.assertNotIn("OP_SERVICE_ACCOUNT_TOKEN", LIVE_SOURCE)
+
+    def test_the_loads_follow_every_configuration_check(self) -> None:
+        names = [step.splitlines()[0] for step in LIVE_STEPS]
+        loads = [
+            index for index, step in enumerate(LIVE_STEPS) if CREDENTIAL_LOAD in step
+        ]
+        self.assertEqual(len(loads), 3)
+        for name in (
+            "Check environment readiness",
+            "Check the 1Password settings",
+            "Check the selected bridge",
+            "Require the expected public key",
+            "Pin the bridge address",
+        ):
+            with self.subTest(name=name):
+                self.assertLess(names.index(f'name: "{name}"'), min(loads))
+        unpack = names.index('name: "Unpack Sigul credentials"')
+        self.assertEqual(loads, list(range(unpack - 3, unpack)))
+
+    def test_unpacking_takes_the_project_source(self) -> None:
+        step = named_step(LIVE_STEPS, "Unpack Sigul credentials")
+        self.assertRegex(step, r"(?m)^        id: creds$")
+        for line in (
+            "SIGUL_CREDENTIALS: ${{ secrets.SIGUL_CREDENTIALS }}",
+            f"CREDENTIAL_SOURCE: ${{{{ {OP_SOURCE} && '1password' || 'secret' }}}}",
+            "LOADED_CONFIG: ${{ steps.op-config.outputs.credential }}",
+            "LOADED_PASSWORD: ${{ steps.op-password.outputs.credential }}",
+            "LOADED_PKI: ${{ steps.op-pki.outputs.credential }}",
+        ):
+            with self.subTest(line=line):
+                self.assertIn(line + "\n", step)
+        self.assertEqual(step_condition(step), f"${{{{ {READY} }}}}")
 
 
 # Replaces df, so a test controls the free space the step sees.

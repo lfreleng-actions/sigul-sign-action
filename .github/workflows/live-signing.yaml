@@ -43,14 +43,18 @@
 # of projects; nothing in this workflow names one. It is a JSON object
 # keyed by environment name:
 #
-#   {"<project>": {"container": "legacy" | "modern", "enabled": true}}
+#   {"<project>": {"container": "legacy" | "modern", "enabled": true,
+#                  "manual": false}}
 #
 # 'container' selects the action's built-in client image, the registry
 # endpoints harden-runner admits and the approved bridges. Listing a
 # project as legacy records its approved unsupported-client exception,
 # so it also sets allow-legacy. A project with 'enabled: false' stays out
-# of every run, scheduled or manual. The 'projects' input narrows a manual
-# run; blank selects every enabled project.
+# of every run, scheduled or manual. A project with 'manual: true', such
+# as a release-signing identity, runs only in a manual run whose
+# 'projects' input names it; 'manual' is optional and defaults to false.
+# The 'projects' input narrows a manual run; blank selects every enabled
+# project that is not manual.
 #
 # The 'resolve' job reads that variable without any environment or
 # secret and builds the matrix for the 'live' job. Outside the main
@@ -59,12 +63,41 @@
 #
 # CREDENTIALS. Each project has its own environment, named after it,
 # which admits only the main branch and carries any other protection
-# rules. Each environment holds:
+# rules. Each project takes the Sigul credentials from one of two
+# sources, never both. The variable SIGUL_OP_VAULT alone chooses: set,
+# the project uses 1Password; unset, this secret:
 #
 #   SIGUL_CREDENTIALS  secret: base64 of the compact JSON document
 #                      {"version":1,"config":<base64 client.conf>,
 #                       "password":<one line>,"pki":<base64 armoured
 #                       bundle>}; every field is masked before use
+#
+# or 1Password, loaded through lfreleng-actions/credential-load-action:
+#
+#   OP_SERVICE_ACCOUNT secret: a 1Password service account token with
+#                      read access to the vault, held in the repository
+#                      or in the project's environment, which takes
+#                      precedence. It reaches only the three load
+#                      steps, which run for a 1Password project alone;
+#                      readiness sees only whether it exists
+#   SIGUL_OP_VAULT     variable: the vault name or ID, mapped for the
+#                      repository owner. Several projects may share one
+#                      vault, each with its own item
+#   SIGUL_OP_ITEM      variable, optional: the item name, default 'sigul';
+#                      another name needs a grant in the repository
+#                      variable CREDENTIAL_LOAD_GRANTS
+#   SIGUL_OP_HOST      variable: the account's sign-in host, such as
+#                      example.1password.com (.com, .eu or .ca)
+#
+# The item holds the fields 'config', 'password' and 'pki', each the
+# same one-line value as in SIGUL_CREDENTIALS. The loader trims leading
+# and trailing whitespace from each, so a passphrase that begins or ends
+# with whitespace needs SIGUL_CREDENTIALS. For a 1Password project
+# harden-runner also admits SIGUL_OP_HOST and cache.agilebits.com, where
+# load-secrets-action downloads its pinned 1Password CLI.
+#
+# Every project's environment also holds:
+#
 #   SIGUL_KEY          variable: the signing key name
 #   SIGUL_URI          variable: the bridge host name, no port. Must name
 #                      one approved bridge below; expected-bridge checks
@@ -74,13 +107,14 @@
 #                      half. The connection test compares the server's key
 #                      with it, and signing verifies the signature with it.
 #
-# A project whose environment lacks any of the four ends its job with a
-# notice and runs no further steps.
+# A project whose environment lacks a credential source or any setting
+# that source needs, or any of these three, ends its job with a notice
+# naming each one and runs no further steps.
 #
 # SCHEDULE. Every six hours, off the hour, a connection test runs for
-# every enabled project. When a scheduled run fails or is cancelled, the
-# 'notify-slack' job posts the failed projects and their first failed
-# step to Slack. Manual runs never post.
+# every enabled project that is not manual. When a scheduled run fails or
+# is cancelled, the 'notify-slack' job posts the failed projects and
+# their first failed step to Slack. Manual runs never post.
 #
 # The legacy 0.207 Sigul client fails on a bridge name that resolves to
 # several addresses (lfreleng-actions/sigul-docker-k8s#102); the modern
@@ -219,7 +253,7 @@ jobs:
                   fail("payload_bytes applies only to the signing mode "
                        "with the sign-data operation")
 
-          selected, skipped = [], []
+          selected, skipped, unnamed = [], [], []
           ref = os.environ["REF"]
           repository = os.environ["REPOSITORY"]
           if repository != HOME_REPOSITORY or ref != "refs/heads/main":
@@ -244,6 +278,9 @@ jobs:
                                     "must be legacy or modern")
                   if not isinstance(entry.get("enabled"), bool):
                       errors.append(f"SIGUL_LIVE_PROJECTS.{name}.enabled "
+                                    "must be true or false")
+                  if not isinstance(entry.get("manual", False), bool):
+                      errors.append(f"SIGUL_LIVE_PROJECTS.{name}.manual "
                                     "must be true or false")
               known = {name.lower(): name for name in projects}
               if len(known) != len(projects):
@@ -270,9 +307,14 @@ jobs:
                       sys.exit(1)
               else:
                   names = list(projects)
+              # A manual project runs only when a manual run names it.
+              scheduled = os.environ["EVENT_NAME"] == "schedule"
               for name in names:
                   entry = projects[name]
-                  if entry["enabled"]:
+                  if (entry["enabled"] and entry.get("manual", False)
+                          and (scheduled or not requested)):
+                      unnamed.append(name)
+                  elif entry["enabled"]:
                       selected.append({"project": name,
                                        "container": entry["container"]})
                   elif requested:
@@ -315,6 +357,9 @@ jobs:
           if skipped:
               lines += ["", "Skipped, disabled in `SIGUL_LIVE_PROJECTS`:", ""]
               lines += [f"- `{name}`" for name in skipped]
+          if unnamed:
+              lines += ["", "Not selected, run only when named:", ""]
+              lines += [f"- `{name}`" for name in unnamed]
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a",
                     encoding="utf-8") as summary:
               summary.write("\n".join(lines) + "\n")
@@ -343,7 +388,9 @@ jobs:
     steps:
       # The firewall starts in a pre hook, before checkout. Keep its policy
       # inline: the organisation loader adds unrelated publishing endpoints.
-      # Admit HTTPS checkout, the selected registry, and one approved bridge.
+      # Admit HTTPS checkout, the selected registry, and one approved bridge;
+      # for a project whose credentials are in 1Password, also its sign-in
+      # host and the 1Password CLI download that load-secrets-action makes.
       - name: 'Harden runner (block)'
         # yamllint disable-line rule:line-length
         uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c  # v2.23.0
@@ -353,8 +400,13 @@ jobs:
           # line: it splits entries on spaces only, and the line breaks a
           # folded block keeps around continuation lines fuse neighbours
           # into one entry, leaving the bridge off the list.
+          # No step has validated SIGUL_OP_HOST yet, and an expression has
+          # no pattern match, so its guard refuses what could widen the
+          # list (a wildcard, a port, a path, a space) or break the entry
+          # (a control character, which toJSON escapes, or an empty
+          # label). 'opvars' refuses any other bad host before checkout.
           allowed-endpoints: >-
-            ${{ format('{0} {1} {2} {3} {4} {5} {6} {7}',
+            ${{ format('{0} {1} {2} {3} {4} {5} {6} {7} {8} {9}',
                 'github.com:443',
                 matrix.container == 'modern' &&
                   'ghcr.io:443 pkg-containers.githubusercontent.com:443' ||
@@ -378,23 +430,56 @@ jobs:
                   (env.BRIDGE_HOST == 'sigul-bridge.onap.org' ||
                    env.BRIDGE_HOST == 'sigul-bridge.opendaylight.org' ||
                    env.BRIDGE_HOST == 'sigul-bridge.o-ran-sc.org') &&
-                  format('{0}:44334', env.BRIDGE_HOST) || '') }}
+                  format('{0}:44334', env.BRIDGE_HOST) || '',
+                vars.SIGUL_OP_VAULT != '' &&
+                  'cache.agilebits.com:443' || '',
+                vars.SIGUL_OP_VAULT != '' &&
+                  (endsWith(vars.SIGUL_OP_HOST, '.1password.com') ||
+                   endsWith(vars.SIGUL_OP_HOST, '.1password.eu') ||
+                   endsWith(vars.SIGUL_OP_HOST, '.1password.ca')) &&
+                  !startsWith(vars.SIGUL_OP_HOST, '.') &&
+                  !contains(vars.SIGUL_OP_HOST, '..') &&
+                  !contains(vars.SIGUL_OP_HOST, '*') &&
+                  !contains(vars.SIGUL_OP_HOST, ' ') &&
+                  !contains(vars.SIGUL_OP_HOST, ':') &&
+                  !contains(vars.SIGUL_OP_HOST, '/') &&
+                  !contains(toJSON(vars.SIGUL_OP_HOST), '\') &&
+                  format('{0}:443', vars.SIGUL_OP_HOST) || '') }}
 
-      # Presence flags only: no secret value reaches this step.
+      # Presence flags only: no secret value reaches this step. A project
+      # takes its credentials from exactly one source; SIGUL_OP_VAULT
+      # alone marks the 1Password one, here, for every later step and for
+      # the firewall. The token's presence never decides: a repository
+      # secret is visible to every project's environment.
       - name: "Check environment readiness"
         id: ready
         shell: bash
         env:
           PROJECT: ${{ matrix.project }}
           HAVE_CREDENTIALS: ${{ secrets.SIGUL_CREDENTIALS != '' }}
+          HAVE_OP_TOKEN: ${{ secrets.OP_SERVICE_ACCOUNT != '' }}
+          SIGUL_OP_VAULT: ${{ vars.SIGUL_OP_VAULT }}
+          SIGUL_OP_HOST: ${{ vars.SIGUL_OP_HOST }}
           SIGUL_KEY: ${{ vars.SIGUL_KEY }}
           SIGUL_URI: ${{ vars.SIGUL_URI }}
           SIGUL_PUBLIC_KEY: ${{ vars.SIGUL_PUBLIC_KEY }}
         run: |
           set -euo pipefail
+          if [ -n "${SIGUL_OP_VAULT}" ] &&
+            [ "${HAVE_CREDENTIALS}" = "true" ]; then
+            echo "::error::${PROJECT}: the environment holds both secret" \
+              "SIGUL_CREDENTIALS and variable SIGUL_OP_VAULT; keep one source"
+            exit 1
+          fi
           missing=()
-          [ "${HAVE_CREDENTIALS}" = "true" ] ||
+          if [ -n "${SIGUL_OP_VAULT}" ]; then
+            [ "${HAVE_OP_TOKEN}" = "true" ] ||
+              missing+=("secret OP_SERVICE_ACCOUNT")
+            [ -n "${SIGUL_OP_HOST//[[:space:]]/}" ] ||
+              missing+=("variable SIGUL_OP_HOST")
+          elif [ "${HAVE_CREDENTIALS}" != "true" ]; then
             missing+=("secret SIGUL_CREDENTIALS")
+          fi
           [ -n "${SIGUL_KEY//[[:space:]]/}" ] ||
             missing+=("variable SIGUL_KEY")
           [ -n "${SIGUL_URI//[[:space:]]/}" ] ||
@@ -409,6 +494,52 @@ jobs:
           else
             echo "ready=true" >> "$GITHUB_OUTPUT"
           fi
+
+      # Before any use: the vault and item reach an op:// reference, and
+      # the host the firewall. No refused value is printed.
+      - name: "Check the 1Password settings"
+        id: opvars
+        if: >-
+          ${{ steps.ready.outputs.ready == 'true'
+          && vars.SIGUL_OP_VAULT != '' }}
+        shell: bash
+        env:
+          SIGUL_OP_VAULT: ${{ vars.SIGUL_OP_VAULT }}
+          SIGUL_OP_ITEM: ${{ vars.SIGUL_OP_ITEM }}
+          SIGUL_OP_HOST: ${{ vars.SIGUL_OP_HOST }}
+          OWNER: ${{ github.repository_owner }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import base64, json, os, re, sys
+
+          # Plain names only: both end up inside an op:// reference.
+          NAME = re.compile(r"[A-Za-z0-9._-]+")
+          LABEL = r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?"
+          HOST = re.compile(rf"(?:{LABEL}\.)+1password\.(?:com|eu|ca)")
+          errors = []
+          vault = os.environ.get("SIGUL_OP_VAULT", "")
+          item = os.environ.get("SIGUL_OP_ITEM", "") or "sigul"
+          host = os.environ.get("SIGUL_OP_HOST", "")
+          if not NAME.fullmatch(vault):
+              errors.append("SIGUL_OP_VAULT must hold only A-Z a-z 0-9 . _ -")
+          if not NAME.fullmatch(item):
+              errors.append("SIGUL_OP_ITEM must hold only A-Z a-z 0-9 . _ -")
+          if not HOST.fullmatch(host):
+              errors.append("SIGUL_OP_HOST must be one lower-case host name "
+                            "ending in .1password.com, .1password.eu or "
+                            ".1password.ca, with no port or path")
+          for message in errors:
+              print(f"::error::{message}")
+          if errors:
+              sys.exit(1)
+          mapping = json.dumps([{"key": os.environ["OWNER"], "value": vault}])
+          # Base64, as credential-load-action prefers: it keeps the
+          # runner's masking of the vault name from garbling the log.
+          encoded = base64.b64encode(mapping.encode()).decode()
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"vault_mapping={encoded}\nitem={item}\n")
+          PY
 
       - name: "Checkout repository"
         if: ${{ steps.ready.outputs.ready == 'true' }}
@@ -538,30 +669,92 @@ jobs:
             echo "object=${tag}" >> "$GITHUB_OUTPUT"
           fi
 
+      # The service account token reaches these three steps and no other.
+      - name: "Load the Sigul configuration from 1Password"
+        id: op-config
+        if: >-
+          ${{ steps.ready.outputs.ready == 'true'
+          && vars.SIGUL_OP_VAULT != '' }}
+        # yamllint disable-line rule:line-length
+        uses: lfreleng-actions/credential-load-action@330fb10b16994db82186a6ad8d6a60a3528534a8  # v2.1.2
+        with:
+          op_service_account_token: ${{ secrets.OP_SERVICE_ACCOUNT }}
+          vault_mapping_json: ${{ steps.opvars.outputs.vault_mapping }}
+          credential_name: ${{ steps.opvars.outputs.item }}
+          credential_grants_json: ${{ vars.CREDENTIAL_LOAD_GRANTS }}
+          field: 'config'
+
+      - name: "Load the Sigul key passphrase from 1Password"
+        id: op-password
+        if: >-
+          ${{ steps.ready.outputs.ready == 'true'
+          && vars.SIGUL_OP_VAULT != '' }}
+        # yamllint disable-line rule:line-length
+        uses: lfreleng-actions/credential-load-action@330fb10b16994db82186a6ad8d6a60a3528534a8  # v2.1.2
+        with:
+          op_service_account_token: ${{ secrets.OP_SERVICE_ACCOUNT }}
+          vault_mapping_json: ${{ steps.opvars.outputs.vault_mapping }}
+          credential_name: ${{ steps.opvars.outputs.item }}
+          credential_grants_json: ${{ vars.CREDENTIAL_LOAD_GRANTS }}
+          field: 'password'
+
+      - name: "Load the Sigul PKI bundle from 1Password"
+        id: op-pki
+        if: >-
+          ${{ steps.ready.outputs.ready == 'true'
+          && vars.SIGUL_OP_VAULT != '' }}
+        # yamllint disable-line rule:line-length
+        uses: lfreleng-actions/credential-load-action@330fb10b16994db82186a6ad8d6a60a3528534a8  # v2.1.2
+        with:
+          op_service_account_token: ${{ secrets.OP_SERVICE_ACCOUNT }}
+          vault_mapping_json: ${{ steps.opvars.outputs.vault_mapping }}
+          credential_name: ${{ steps.opvars.outputs.item }}
+          credential_grants_json: ${{ vars.CREDENTIAL_LOAD_GRANTS }}
+          field: 'pki'
+
+      # Either source, one set of checks and outputs.
       - name: "Unpack Sigul credentials"
         id: creds
         if: ${{ steps.ready.outputs.ready == 'true' }}
         shell: bash
         env:
           SIGUL_CREDENTIALS: ${{ secrets.SIGUL_CREDENTIALS }}
+          # yamllint disable-line rule:line-length
+          CREDENTIAL_SOURCE: ${{ vars.SIGUL_OP_VAULT != '' && '1password' || 'secret' }}
+          LOADED_CONFIG: ${{ steps.op-config.outputs.credential }}
+          LOADED_PASSWORD: ${{ steps.op-password.outputs.credential }}
+          LOADED_PKI: ${{ steps.op-pki.outputs.credential }}
         run: |
           set -euo pipefail
           python3 - <<'PY'
           import base64, binascii, json, os, sys
-          encoded = "".join(os.environ["SIGUL_CREDENTIALS"].split())
-          try:
-              doc = json.loads(base64.b64decode(encoded, validate=True))
-          except (binascii.Error, ValueError):
-              sys.exit("::error::SIGUL_CREDENTIALS is not base64 encoded JSON")
-          if doc.get("version") != 1:
-              sys.exit("::error::SIGUL_CREDENTIALS has an unsupported version")
-          lines = []
-          for key in ("config", "password", "pki"):
+          if os.environ.get("CREDENTIAL_SOURCE") == "1password":
+              doc = {key: os.environ.get(f"LOADED_{key.upper()}", "")
+                     for key in ("config", "password", "pki")}
+              label = "1Password field {}"
+          else:
+              encoded = "".join(os.environ["SIGUL_CREDENTIALS"].split())
+              try:
+                  doc = json.loads(base64.b64decode(encoded, validate=True))
+              except (binascii.Error, ValueError):
+                  sys.exit("::error::SIGUL_CREDENTIALS is not base64 "
+                           "encoded JSON")
+              if doc.get("version") != 1:
+                  sys.exit("::error::SIGUL_CREDENTIALS has an unsupported "
+                           "version")
+              label = "SIGUL_CREDENTIALS.{}"
+          keys = ("config", "password", "pki")
+          # Check every field before masking any, so a refused set
+          # prints none of its values.
+          for key in keys:
               value = doc.get(key)
               if (not isinstance(value, str) or not value
                       or "\n" in value or "\r" in value):
-                  sys.exit(f"::error::SIGUL_CREDENTIALS.{key} "
+                  sys.exit(f"::error::{label.format(key)} "
                            "must be one non-empty line")
+          lines = []
+          for key in keys:
+              value = doc[key]
               # The runner percent-decodes command data: escape it, or a
               # value holding "%25" would register a different string as
               # its mask.
