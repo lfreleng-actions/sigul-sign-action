@@ -365,7 +365,6 @@ class LiveAllowlistTests(unittest.TestCase):
             placeholders, [str(number) for number in range(len(values))], template
         )
 
-    @unittest.expectedFailure
     def test_1password_endpoints_open_only_for_a_1password_project(self) -> None:
         _, *values = allowlist_arguments()
         guarded = f"{OP_SOURCE} &&"
@@ -402,7 +401,6 @@ class LiveAllowlistTests(unittest.TestCase):
                 with self.subTest(value=value):
                     self.assertNotIn("vars.", value)
 
-    @unittest.expectedFailure
     def test_1password_host_guard_refuses_what_could_widen_the_list(self) -> None:
         guard = op_host_guard()
         for host in (
@@ -624,7 +622,6 @@ class LiveCredentialTests(WorkflowShellTests):
         self.addCleanup(self.assertNotIn, "Traceback", done.stdout + done.stderr)
         return done
 
-    @unittest.expectedFailure
     def test_1password_values_write_every_field(self) -> None:
         phrase = "prefix:%25suffix"
         done = self.unpack_loaded(password=phrase)
@@ -636,7 +633,6 @@ class LiveCredentialTests(WorkflowShellTests):
         for value in (CONFIG, "prefix:%2525suffix", PKI):
             self.assertIn(f"::add-mask::{value}\n", done.stdout)
 
-    @unittest.expectedFailure
     def test_1password_values_are_masked_before_any_output(self) -> None:
         done = self.shell(
             live_script("Unpack Sigul credentials"),
@@ -651,7 +647,6 @@ class LiveCredentialTests(WorkflowShellTests):
         for value in VALID.values():
             self.assertIn(f"::add-mask::{value}\n", done.stdout)
 
-    @unittest.expectedFailure
     def test_empty_or_multi_line_1password_values_are_refused(self) -> None:
         for key in VALID:
             for value in ("", f"{PHRASE}\nsecond", f"{PHRASE}\rsecond", "\n"):
@@ -697,7 +692,6 @@ class LiveOnePasswordSettingsTests(WorkflowShellTests):
         # Each refused value worth spotting carries this marker.
         self.assertNotIn("xyzzy", done.stdout + done.stderr)
 
-    @unittest.expectedFailure
     def test_valid_settings_write_the_mapping_and_the_item(self) -> None:
         for item, expected in (("", "sigul"), ("Sigul_2.release-x", None)):
             with self.subTest(item=item):
@@ -711,7 +705,6 @@ class LiveOnePasswordSettingsTests(WorkflowShellTests):
                     [{"key": "lfreleng-actions", "value": "synthetic-vault"}],
                 )
 
-    @unittest.expectedFailure
     def test_each_project_names_its_item_in_a_shared_vault(self) -> None:
         vault = "y2ve7o25jvgpb2zhxqtkjopefi"
         for item in ("sigul-onap", "sigul-opendaylight", "sigul-o-ran-sc"):
@@ -725,7 +718,6 @@ class LiveOnePasswordSettingsTests(WorkflowShellTests):
                     [{"key": "lfreleng-actions", "value": vault}],
                 )
 
-    @unittest.expectedFailure
     def test_every_accepted_host_suffix(self) -> None:
         for host in (
             "example.1password.com",
@@ -737,7 +729,6 @@ class LiveOnePasswordSettingsTests(WorkflowShellTests):
                 done, _ = self.settle(SIGUL_OP_HOST=host)
                 self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
 
-    @unittest.expectedFailure
     def test_a_bad_vault_or_item_is_refused_unprinted(self) -> None:
         for variable in ("SIGUL_OP_VAULT", "SIGUL_OP_ITEM"):
             for value in (
@@ -754,7 +745,6 @@ class LiveOnePasswordSettingsTests(WorkflowShellTests):
                     self.assert_refused(variable, value)
         self.assert_refused("SIGUL_OP_VAULT", "")
 
-    @unittest.expectedFailure
     def test_a_bad_host_is_refused_unprinted(self) -> None:
         for host in (
             "",
@@ -775,7 +765,6 @@ class LiveOnePasswordSettingsTests(WorkflowShellTests):
             with self.subTest(host=host):
                 self.assert_refused("SIGUL_OP_HOST", host)
 
-    @unittest.expectedFailure
     def test_settings_reach_the_step_through_env(self) -> None:
         step = named_step(LIVE_STEPS, "Check the 1Password settings")
         self.assertRegex(step, r"(?m)^        id: opvars$")
@@ -907,7 +896,6 @@ class LiveReadinessTests(WorkflowShellTests):
         for item in ("SIGUL_CREDENTIALS", "SIGUL_KEY", "SIGUL_URI", "SIGUL_PUBLIC_KEY"):
             self.assertIn(item, notices[0])
 
-    @unittest.expectedFailure
     def test_readiness_reads_no_secret_value(self) -> None:
         step = named_step(LIVE_STEPS, "Check environment readiness")
         self.assertRegex(step, r"(?m)^        id: ready$")
@@ -921,7 +909,6 @@ class LiveReadinessTests(WorkflowShellTests):
             ],
         )
 
-    @unittest.expectedFailure
     def test_a_1password_project_is_ready(self) -> None:
         for item in ("", "sigul-other"):
             with self.subTest(item=item):
@@ -962,7 +949,6 @@ class LiveReadinessTests(WorkflowShellTests):
         self.assertIn("::notice::synthetic-project: not configured", done.stdout)
         self.assertIn("SIGUL_CREDENTIALS", done.stdout)
 
-    @unittest.expectedFailure
     def test_both_sources_are_a_configuration_error(self) -> None:
         for env in (
             {**OP_PROJECT, "HAVE_CREDENTIALS": "true"},
@@ -985,7 +971,6 @@ class LiveReadinessTests(WorkflowShellTests):
                 self.assertIn("keep one", errors[0])
                 self.assertNotIn("synthetic-vault", done.stdout + done.stderr)
 
-    @unittest.expectedFailure
     def test_a_1password_project_names_each_missing_variable(self) -> None:
         for env, items in (
             ({"HAVE_OP_TOKEN": "false"}, ("secret OP_SERVICE_ACCOUNT",)),
@@ -1287,7 +1272,6 @@ class ResolveTests(WorkflowShellTests):
                 line = f"        uses: lfreleng-actions/list-splitter-action@{ref}\n"
                 self.assertNotRegex(line, LIST_SPLITTER_PIN)
 
-    @unittest.expectedFailure
     def test_a_manual_project_stays_out_of_a_schedule(self) -> None:
         done, outputs = self.resolve(
             projects=MANUAL_PROJECTS, EVENT_NAME="schedule", MODE_INPUT=""
@@ -1295,7 +1279,6 @@ class ResolveTests(WorkflowShellTests):
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
         self.assert_selected(outputs, ("alpha", "legacy"), ("beta", "modern"))
 
-    @unittest.expectedFailure
     def test_a_manual_project_stays_out_of_a_blank_manual_run(self) -> None:
         done, outputs = self.resolve([], MANUAL_PROJECTS)
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
@@ -1316,7 +1299,6 @@ class ResolveTests(WorkflowShellTests):
             done.stdout,
         )
 
-    @unittest.expectedFailure
     def test_a_manual_flag_must_be_true_or_false(self) -> None:
         manuals: tuple[object, ...] = ("true", 1, 0, None, [])
         for manual in manuals:
@@ -1346,7 +1328,6 @@ class ResolveTests(WorkflowShellTests):
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
         self.assert_selected(outputs, ("alpha", "legacy"), ("beta", "modern"))
 
-    @unittest.expectedFailure
     def test_the_summary_lists_manual_projects_left_out(self) -> None:
         for env in ({}, {"EVENT_NAME": "schedule", "MODE_INPUT": ""}):
             with self.subTest(env=env):
@@ -1636,7 +1617,6 @@ class LiveSigningWiringTests(unittest.TestCase):
                 self.assertNotIn("max-retries:", step)
                 self.assertNotIn("attempt-timeout:", step)
 
-    @unittest.expectedFailure
     def test_the_1password_loads_are_pinned_and_wired(self) -> None:
         loads = [step for step in LIVE_STEPS if CREDENTIAL_LOAD in step]
         self.assertEqual(len(loads), 3)
@@ -1663,7 +1643,6 @@ class LiveSigningWiringTests(unittest.TestCase):
                     self.assertRegex(step, rf"(?m)^        id: op-{field[1]}$")
         self.assertEqual(sorted(fields), ["config", "password", "pki"])
 
-    @unittest.expectedFailure
     def test_the_token_reaches_the_loads_alone(self) -> None:
         token = "secrets.OP_SERVICE_ACCOUNT"
         # The token may be a repository secret, visible to every project's
@@ -1686,7 +1665,6 @@ class LiveSigningWiringTests(unittest.TestCase):
         self.assertEqual(len(re.findall(rf"{re.escape(token)}\b", LIVE_SOURCE)), 4)
         self.assertNotIn("OP_SERVICE_ACCOUNT_TOKEN", LIVE_SOURCE)
 
-    @unittest.expectedFailure
     def test_the_loads_follow_every_configuration_check(self) -> None:
         names = [step.splitlines()[0] for step in LIVE_STEPS]
         loads = [
@@ -1705,7 +1683,6 @@ class LiveSigningWiringTests(unittest.TestCase):
         unpack = names.index('name: "Unpack Sigul credentials"')
         self.assertEqual(loads, list(range(unpack - 3, unpack)))
 
-    @unittest.expectedFailure
     def test_unpacking_takes_the_project_source(self) -> None:
         step = named_step(LIVE_STEPS, "Unpack Sigul credentials")
         self.assertRegex(step, r"(?m)^        id: creds$")

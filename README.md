@@ -774,43 +774,86 @@ project. It runs in one of three modes:
   `SIGUL_PUBLIC_KEY`.
 
 A scheduled run starts every six hours, at 17 minutes past, and runs
-`connection-test` for every enabled project. When a scheduled run fails, times
-out, or someone cancels it, the `notify-slack` job posts to Slack, naming each
-failed project and its first failed step, such as `Check the selected bridge` or
-`Compare the server's key`, with a link to the run. If it cannot list the
-run's jobs, it still posts the alert with the link. If Slack rejects the
-post, the job fails. Manual runs never post.
+`connection-test` for every enabled project that is not manual. When a
+scheduled run fails, times out, or someone cancels it, the `notify-slack` job
+posts to Slack, naming each failed project and its first failed step, such as
+`Check the selected bridge` or `Compare the server's key`, with a link to the
+run. If it cannot list the run's jobs, it still posts the alert with the
+link. If Slack rejects the post, the job fails. Manual runs never post.
 That job reads `SLACK_BOT_TOKEN` inside the `notifications` environment and
 posts to the channel in `SLACK_CHANNEL_ID`.
 
 Dispatch a manual run from `main` with a `mode`, an optional `projects` list
-(comma, space or newline separated; blank selects every enabled project)
-and, for `signing`, an `operation`.
+(comma, space or newline separated; blank selects every enabled project
+that is not manual) and, for `signing`, an `operation`.
 
 - **The repository variable `SIGUL_LIVE_PROJECTS` lists the projects**, and
   nothing else does. This JSON object, keyed by environment name, gives each
-  project's `container`, `legacy` or `modern`, and `enabled`, `true` or
-  `false`:
+  project's `container`, `legacy` or `modern`, `enabled`, `true` or
+  `false`, and an optional `manual`, `true` or `false` (default):
 
   ```json
-  {"example": {"container": "modern", "enabled": true}}
+  {
+    "example": {"container": "modern", "enabled": true},
+    "example-release": {
+      "container": "modern", "enabled": true, "manual": true
+    }
+  }
   ```
 
   `container` selects the client image, the registry endpoints and the
   approved bridges. Listing a project as `legacy` records its approved
   unsupported-client exception, so the workflow sets `allow-legacy` for it.
   A project with `enabled: false` stays out of every run, scheduled or manual;
-  naming it draws a warning. The `resolve` job fails when the variable is
+  naming it draws a warning. A project with `manual: true` runs in a manual
+  run whose `projects` input names it, and in no other; the schedule and a
+  blank `projects` leave it out, and the job summary lists it. Give a
+  release-signing identity its own manual project, with its credentials in a
+  1Password vault of their own, so routine runs never load them. The
+  `resolve` job fails when the variable is
   missing or malformed, and reports every unknown project name at once.
 - **Each project has its own GitHub environment**, named after it, which
   admits the `main` branch and no other. Protect it as described in the
   production prerequisites; the checked-in workflow does not create reviewer
   or ref-protection rules. A run from any other branch, or from a fork,
-  selects no projects and ends with a notice. Each environment holds:
+  selects no projects and ends with a notice. Each project takes its Sigul
+  credentials from one source, and the variable `SIGUL_OP_VAULT` alone
+  chooses which: set, 1Password; unset, the secret. Either:
   - **The secret `SIGUL_CREDENTIALS`**: base64 of a compact JSON document
     carrying `version` 1, the base64 `config`, the one-line `password` and
     the base64 armoured `pki`. The workflow masks every field before passing
     it on.
+  - **Or 1Password**, loaded through
+    [`credential-load-action`](https://github.com/lfreleng-actions/credential-load-action)
+    from an item whose fields `config`, `password` and `pki` hold the same
+    one-line values:
+
+    | Name                 | Kind     | Holds                           |
+    | -------------------- | -------- | ------------------------------- |
+    | `OP_SERVICE_ACCOUNT` | secret   | A token that can read the vault |
+    | `SIGUL_OP_VAULT`     | variable | The vault name or ID            |
+    | `SIGUL_OP_ITEM`      | variable | The item; `sigul` if unset      |
+    | `SIGUL_OP_HOST`      | variable | The sign-in host                |
+
+    `SIGUL_OP_HOST` is a host such as `example.1password.com`, ending in
+    `.1password.com`, `.1password.eu` or `.1password.ca`. An item named
+    other than the repository needs a grant in the repository variable
+    `CREDENTIAL_LOAD_GRANTS`, as that action describes. Projects may share
+    one vault, each with its own item. `OP_SERVICE_ACCOUNT` may be a
+    repository secret or a secret of the project's environment, which takes
+    precedence. The token reaches the three load steps and no other, and
+    those steps run for a 1Password project alone; the readiness check sees
+    whether the secret exists, nothing more. The workflow checks the vault,
+    item and host names before use, and masks every field as it does for the
+    secret.
+    The 1Password action trims leading and trailing whitespace from each
+    field, so a passphrase that begins or ends with whitespace needs
+    `SIGUL_CREDENTIALS`.
+
+  A project with `SIGUL_OP_VAULT` set whose environment also holds
+  `SIGUL_CREDENTIALS` fails its job; keep one source. A project without
+  `SIGUL_OP_VAULT` uses `SIGUL_CREDENTIALS`; a visible `OP_SERVICE_ACCOUNT`
+  changes nothing for it. Each environment also holds:
   - **The variable `SIGUL_KEY`**, the signing key name.
   - **The variable `SIGUL_URI`**, the bridge host name without a port. It
     must identify one approved bridge for the project's client and match
@@ -819,8 +862,9 @@ and, for `signing`, an `operation`.
     public signing key. The workflow refuses a connection test or signing run
     without it, before the credentialed action.
 
-  A project whose environment lacks any of these four ends its job with a
-  notice naming what is missing, and runs no further steps.
+  A project whose environment lacks a credential source, a setting that
+  source needs, or any of these three ends its job with a notice naming
+  what is missing, and runs no further steps.
 - **The legacy Sigul client fails on a bridge name that resolves to more than
   one address**, as the modern one did before `v2.6.7`
   ([sigul-docker-k8s#102](https://github.com/lfreleng-actions/sigul-docker-k8s/issues/102)).
@@ -830,8 +874,10 @@ and, for `signing`, an `operation`.
   connects to the bridge in every mode.
 - The inline harden-runner policy blocks egress except for that selected
   bridge on port 44334, the selected image registry's endpoints and GitHub
-  checkout over HTTPS. It does not enable all bridges or unrelated
-  publishing endpoints.
+  checkout over HTTPS. For a 1Password project it also admits
+  `SIGUL_OP_HOST` and `cache.agilebits.com`, where the 1Password action
+  downloads its pinned CLI, both on port 443. It does not enable all bridges
+  or unrelated publishing endpoints.
 
 A passing automated workflow is not proof that the server signs or that the
 returned signature verifies. Complete the non-dry live verification before
