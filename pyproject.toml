@@ -32,6 +32,7 @@
 # container-side helpers directly. Both check for Linux, the only
 # platform the action runs on, whatever the developer's own machine is.
 [tool.basedpyright]
+typeCheckingMode = "recommended"
 pythonVersion = "3.10"
 pythonPlatform = "Linux"
 ignore = ["scripts/container"]
