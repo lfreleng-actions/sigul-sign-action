@@ -29,6 +29,7 @@ from prepare_credentials import (
     write_private,
 )
 
+from tests.fuzz.fuzz_credential_archive import truncated_sparse_extension
 from tests.helpers import scratch
 
 CONFIG = "[client]\nbridge-hostname: bridge.example.org\n[nss]\nnss-password: x\n"
@@ -248,6 +249,14 @@ class ArchiveFormatTests(unittest.TestCase):
         _ = archive.write_bytes(b"\x1f\x8b\x08\0\0\0\0\0\0\xff\x07" + bytes(8))
         with self.assertRaises(ActionError):
             extract_bundle(archive, scratch(self) / "pki")
+
+    def test_truncated_sparse_extension_is_a_safe_action_error(self) -> None:
+        archive = scratch(self) / "sparse.tar"
+        _ = archive.write_bytes(truncated_sparse_extension())
+        destination = scratch(self) / "pki"
+        with self.assertRaises(ActionError):
+            extract_bundle(archive, destination)
+        self.assertFalse(destination.exists())
 
     def test_decompressed_metadata_has_a_separate_budget(self) -> None:
         member, data = entry("file")

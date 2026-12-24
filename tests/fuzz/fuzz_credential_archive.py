@@ -467,6 +467,16 @@ def _gzip(data: bytes) -> bytes:
     return gzip.compress(data, mtime=0)
 
 
+def truncated_sparse_extension() -> bytes:
+    """Return a GNU sparse header that promises a missing extension block."""
+    header = bytearray(tarfile.TarInfo("sparse").tobuf(format=tarfile.GNU_FORMAT)[:512])
+    header[156:157] = tarfile.GNUTYPE_SPARSE
+    header[482] = 1  # isextended
+    header[148:156] = b" " * 8
+    header[148:156] = b"%06o\0 " % sum(header)
+    return bytes(header)
+
+
 def seeds() -> list[bytes]:
     """Return seed archives that reach each branch and each limit.
 
@@ -507,6 +517,7 @@ def seeds() -> list[bytes]:
         tar_of(entry("fifo", kind=tarfile.FIFOTYPE)),
         tar_of(entry("device", kind=tarfile.CHRTYPE)),
         tar_of(entry("sparse", b"s", kind=tarfile.GNUTYPE_SPARSE)),
+        truncated_sparse_extension(),
         tar_of(pax_sparse("sparse", b"s")),
         tar_of(entry("contiguous", b"c", kind=tarfile.CONTTYPE)),
         tar_of(entry("../escape", b"x")),
