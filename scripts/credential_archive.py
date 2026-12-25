@@ -191,6 +191,8 @@ def extract_bundle(archive: Path, destination: Path) -> None:
     except (
         OSError,
         EOFError,
+        # tarfile raises IndexError for a truncated GNU sparse extension.
+        IndexError,
         tarfile.TarError,
         lzma.LZMAError,
         zlib.error,
